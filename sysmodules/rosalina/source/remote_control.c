@@ -298,7 +298,10 @@ static bool rcSendFile(int fd, const char *path)
     u64 sent = 0;
     while(ok && sent < size)
     {
-        res = IFile_Read(&f, &total, rcBuf, RC_BUF_SIZE);
+        // Never send more than announced: the file may grow during the transfer
+        // (a log being appended to), which would desync the protocol.
+        u64 left = size - sent;
+        res = IFile_Read(&f, &total, rcBuf, left < RC_BUF_SIZE ? (u32)left : RC_BUF_SIZE);
         if(R_FAILED(res) || total == 0)
         {
             ok = false; // stream is now out of sync, the connection gets closed
