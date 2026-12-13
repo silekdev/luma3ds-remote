@@ -71,7 +71,7 @@ The [scenario and MCP guide](bridge/README.md) covers Azahar-style YAML and JSON
 - `bridge/3ds`: Python command-line client.
 - `bridge/mock_server.py`: local development simulator (loopback only; its test password is not for real consoles).
 
-Based on upstream commit [`a50bf165`](https://github.com/LumaTeam/Luma3DS/commit/a50bf165f04f91c1bcf8a9384f773d4855cf50e1). The commit history preserves the contributions from LumaTeam and the original remote project.
+The original remote implementation started from upstream commit [`a50bf165`](https://github.com/LumaTeam/Luma3DS/commit/a50bf165f04f91c1bcf8a9384f773d4855cf50e1). This branch incorporates upstream updates through [`78d2a27`](https://github.com/LumaTeam/Luma3DS/commit/78d2a27cc92220bde8365caa48e3291363f2e253). The commit history preserves the contributions from LumaTeam and the original remote project.
 
 ## License and credits
 
