@@ -6,13 +6,16 @@
 *     AUTH <password>            must be the first command
 *     PING                       -> OK pong
 *     INFO                       -> OK key=value ...
+*     SHOTR TOP|BOT|TOPR         -> OK <width> 240\n + framed BGR blocks
 *     SHOT TOP|BOT|TOPR          -> OK <n>\n + <n> bytes BMP
 *     LS <path>                  -> OK\n + lines "d|f <size> <name>" + ".\n"
 *     GET <path>                 -> OK <n>\n + <n> bytes
 *     PUT <n> <path>\n + <n> bytes -> OK
 *     MKDIR|RM|RMDIR <path>      -> OK
 *     MV <src>\t<dst>            -> OK
-*     INPUT ON|OFF               -> starts/stops InputRedirection (UDP port 4950)
+*     INPUT ON|FULL|OFF               -> starts/stops InputRedirection (UDP port 4950)
+*     BATCH <hid,touch,ir,hold_ms,after_ms> [...] -> OK after local playback
+*     DRAG <x1> <y1> <x2> <y2> <ms> -> OK after local touch drag
 *     REBOOT                     -> OK, then hardware reset
 *     QUIT
 *   Paths are on the SD card, ASCII only.
@@ -22,6 +25,8 @@
 #include <arpa/inet.h>
 #include <string.h>
 #include "remote_control.h"
+#include "remote_control_protocol.h"
+#include "remote_rle.h"
 #include "minisoc.h"
 #include "sock_util.h"
 #include "MyThread.h"
@@ -31,6 +36,7 @@
 #include "menu.h"
 #include "memory.h"
 #include "input_redirection.h"
+#include "sleep.h"
 #include "menus/miscellaneous.h"
 
 #define RC_IDLE_TIMEOUT_MS  (10 * 60 * 1000)
@@ -50,6 +56,7 @@ static bool rcThreadCreated = false;
 static bool rcBootMode = false;
 static u8 CTR_ALIGN(8) rcThreadStack[0x3000];
 static u8 CTR_ALIGN(8) rcBuf[RC_BUF_SIZE];
+static RcStream rcStream;
 static char rcLine[320];
 static char rcPassword[64];
 static bool rcAutostart = false;
@@ -161,7 +168,7 @@ static bool rcSendErr(int fd, Result res, const char *what)
 }
 
 // >0: bytes received, <=0: closed, error, timeout or stop
-static int rcRecvSome(int fd, void *buf, u32 len, u32 timeoutMs)
+static int rcRecvSome(int fd, void *buf, size_t len, u32 timeoutMs)
 {
     if(rcWaitReadable(fd, timeoutMs) != 1)
         return -1;
@@ -170,30 +177,39 @@ static int rcRecvSome(int fd, void *buf, u32 len, u32 timeoutMs)
     return socRecv(fd, buf, len, 0);
 }
 
-// Returns line length, or -1. Strips the trailing CR/LF.
-static int rcRecvLine(int fd, char *line, u32 size, u32 timeoutMs)
-{
-    u32 n = 0;
-    while(n + 1 < size)
-    {
-        char c;
-        if(rcRecvSome(fd, &c, 1, timeoutMs) <= 0)
-            return -1;
-        if(c == '\n')
-        {
-            if(n > 0 && line[n - 1] == '\r')
-                n--;
-            line[n] = 0;
-            return (int)n;
-        }
-        line[n++] = c;
-    }
-    return -1;
-}
-
 /* ------------------------------------------------------------ screenshot */
 
-static bool rcSendScreenshot(int fd, bool top, bool left)
+// Split the existing scratch space into raw and encoded blocks, reserving
+// a pair of little-endian lengths before each for a single send per chunk.
+static bool rcSendRle(int fd, bool top, bool left, u32 width)
+{
+    char hdr[32];
+    sprintf(hdr, "OK %lu 240\n", width);
+    if(!rcSendStr(fd, hdr))
+        return false;
+
+    svcFlushEntireDataCache();
+    u8 *raw = rcBuf + 4;
+    u8 *encoded = raw + RC_BUF_SIZE / 2;
+    u32 stride = 3 * width;
+    u32 lines = (RC_BUF_SIZE / 2 - 4) / stride;
+    for(u32 y = 0; y < 240; y += lines)
+    {
+        u32 n = 240 - y < lines ? 240 - y : lines;
+        // Transfer each native line once. The client doubles rows in wide mode.
+        Draw_ConvertFrameBufferLines((u8 *)((u32)raw - y * stride), width, y, n, 1, top, left);
+        u32 size = n * stride;
+        u32 packed = RcRle_Encode(encoded, raw, size);
+        u8 *block = (packed < size ? encoded : raw) - 4;
+        u16 lengths[2] = { (u16)size, (u16)packed };
+        memcpy(block, lengths, sizeof(lengths));
+        if(!rcSendAll(fd, block, packed + 4))
+            return false;
+    }
+    return true;
+}
+
+static bool rcSendScreenshot(int fd, bool top, bool left, bool rle)
 {
     bool is3d;
     u32 width;
@@ -202,6 +218,9 @@ static bool rcSendScreenshot(int fd, bool top, bool left)
     Draw_GetCurrentScreenInfo(&width, &is3d, top);
     if(top && !left && !(is3d && Draw_GetCurrentFramebufferAddress(true, true) != Draw_GetCurrentFramebufferAddress(true, false)))
         return rcSendStr(fd, "ERR not-3d\n");
+
+    if(rle)
+        return rcSendRle(fd, top, left, width);
 
     u32 scale = width > 400 ? 2 : 1;
     u32 lineSize = 3 * width;
@@ -348,7 +367,8 @@ static bool rcReceiveFile(int fd, char *args)
     while(received < size)
     {
         u64 left = size - received;
-        int n = rcRecvSome(fd, rcBuf, left < RC_BUF_SIZE ? (u32)left : RC_BUF_SIZE, 30 * 1000);
+        int n = RcStream_Read(&rcStream, rcRecvSome, fd, rcBuf,
+                              left < RC_BUF_SIZE ? (u32)left : RC_BUF_SIZE, 30 * 1000);
         if(n <= 0)
         {
             streamOk = false;
@@ -419,23 +439,23 @@ static void rcUpdateInputMenuTitle(void)
 }
 
 // Same sequence as MiscellaneousMenu_InputRedirection, without the UI.
-static Result rcStartInputRedirection(void)
+static Result rcStartInputRedirection(bool requestIr)
 {
     if(inputRedirectionEnabled)
-        return 0;
+        return InputRedirection_ConfigurePatches(true, requestIr);
 
     bool registered = false;
     Result res = srvIsServiceRegistered(&registered, "soc:U");
     if(R_FAILED(res) || !registered)
         return R_FAILED(res) ? res : (Result)0xE0000003;
-    if(isN3DS)
+    if(isN3DS && requestIr)
     {
         res = srvIsServiceRegistered(&registered, "ir:rst");
         if(R_FAILED(res) || !registered)
             return R_FAILED(res) ? res : (Result)0xE0000004;
     }
 
-    res = InputRedirection_DoOrUndoPatches();
+    res = InputRedirection_ConfigurePatches(true, requestIr);
     if(R_FAILED(res))
         return res;
 
@@ -450,13 +470,13 @@ static Result rcStartInputRedirection(void)
         if(res != 0)
         {
             svcCloseHandle(inputRedirectionThreadStartedEvent);
-            InputRedirection_DoOrUndoPatches();
+            InputRedirection_SetPatches(false);
             inputRedirectionEnabled = false;
         }
         inputRedirectionStartResult = 0;
     }
     else
-        InputRedirection_DoOrUndoPatches();
+        InputRedirection_SetPatches(false);
 
     rcUpdateInputMenuTitle();
     return res;
@@ -464,8 +484,6 @@ static Result rcStartInputRedirection(void)
 
 static Result rcStopInputRedirection(void)
 {
-    if(!inputRedirectionEnabled)
-        return 0;
     Result res = InputRedirection_Disable(5 * 1000 * 1000 * 1000LL);
     rcUpdateInputMenuTitle();
     return res;
@@ -476,7 +494,6 @@ static Result rcStopInputRedirection(void)
 // releases everything. With ms=0 the state is kept until the next PAD command.
 static bool rcPad(int fd, char *args)
 {
-    static const u32 neutral[5] = { 0x00000FFF, 0x02000000, 0x007FF7FF, 0x80800081, 0 };
     u32 state[5];
     char *p = args;
     bool ok = true;
@@ -490,10 +507,10 @@ static bool rcPad(int fd, char *args)
     u32 ms = ok ? (u32)xstrtoul(p, &p, 10, false, &ok) : 0;
     if(!ok)
         return rcSendStr(fd, "ERR syntax\n");
-    if(ms > 10000)
-        ms = 10000;
+    if(ms > RC_INPUT_MAX_MS)
+        ms = RC_INPUT_MAX_MS;
 
-    Result res = rcStartInputRedirection();
+    Result res = rcStartInputRedirection(state[3] != rcNeutralPad[3]);
     if(R_FAILED(res))
         return rcSendErr(fd, res, "input");
 
@@ -501,9 +518,79 @@ static bool rcPad(int fd, char *args)
     if(ms > 0)
     {
         svcSleepThread((s64)ms * 1000 * 1000LL);
-        InputRedirection_SetRemoteState(neutral);
+        InputRedirection_SetRemoteState(rcNeutralPad);
     }
     return rcSendStr(fd, "OK\n");
+}
+
+static int rcRecvReady(int fd, void *data, size_t size, u32 timeoutMs)
+{
+    (void)timeoutMs;
+    return socRecv(fd, data, size, 0);
+}
+
+static bool rcWaitBatch(int fd, u32 ms)
+{
+    u64 deadline = svcGetSystemTick() + (u64)ms * SYSCLOCK_ARM11 / 1000;
+    u64 now = svcGetSystemTick();
+    do
+    {
+        if(rcShouldStop() || !inputRedirectionEnabled || Sleep__IsSleeping())
+            return false;
+
+        u64 ticks = now < deadline ? deadline - now : 0;
+        u32 timeoutMs = (u32)((ticks * 1000 + SYSCLOCK_ARM11 - 1) / SYSCLOCK_ARM11);
+        if(timeoutMs > 25)
+            timeoutMs = 25;
+
+        bool haveSpace = rcStream.count < sizeof(rcStream.bytes);
+        struct pollfd pfd = { .fd = fd, .events = haveSpace ? POLLIN : 0 };
+        int result = socPoll(&pfd, 1, (int)timeoutMs);
+        if(result < 0 || (pfd.revents & (POLLERR | POLLHUP | POLLNVAL)))
+            return false;
+
+        // Read ahead to detect EOF while preserving any queued commands or PUT data.
+        if(haveSpace && (pfd.revents & POLLIN) && RcStream_Fill(&rcStream, rcRecvReady, fd, 0) <= 0)
+            return false;
+
+        now = svcGetSystemTick();
+    } while(now < deadline);
+    return !rcShouldStop() && inputRedirectionEnabled && !Sleep__IsSleeping();
+}
+
+static bool rcBatch(int fd, const char *args)
+{
+    RcBatch batch;
+    if(!RcBatch_Parse(&batch, args))
+        return rcSendStr(fd, "ERR syntax\n");
+
+    bool requestIr = false;
+    for(size_t i = 0; i < batch.count; i++)
+        requestIr |= batch.steps[i].state[3] != rcNeutralPad[3];
+    Result res = rcStartInputRedirection(requestIr);
+    if(R_FAILED(res))
+        return rcSendErr(fd, res, "input");
+
+    InputRedirection_SetLocalBatchActive(true);
+    bool completed = RcBatch_Run(&batch, InputRedirection_SetLocalBatchState, rcWaitBatch, fd);
+    InputRedirection_SetLocalBatchActive(false);
+    return completed && rcSendStr(fd, "OK\n");
+}
+
+static bool rcDrag(int fd, const char *args)
+{
+    RcDrag drag;
+    if(!RcDrag_Parse(&drag, args))
+        return rcSendStr(fd, "ERR syntax\n");
+
+    Result res = rcStartInputRedirection(false);
+    if(R_FAILED(res))
+        return rcSendErr(fd, res, "input");
+
+    InputRedirection_SetLocalBatchActive(true);
+    bool completed = RcDrag_Run(&drag, InputRedirection_SetLocalBatchState, rcWaitBatch, fd);
+    InputRedirection_SetLocalBatchActive(false);
+    return completed && rcSendStr(fd, "OK\n");
 }
 
 /* --------------------------------------------------------------- session */
@@ -515,7 +602,7 @@ static bool rcSendInfo(int fd)
     Draw_GetCurrentScreenInfo(&topWidth, &is3d, true);
 
     char msg[128];
-    sprintf(msg, "OK n3ds=%d top=%lu 3d=%d input=%d port=%d ver=3\n",
+    sprintf(msg, "OK n3ds=%d top=%lu 3d=%d input=%d port=%d ver=3 batch=1 rle=1 drag=1 hid_only=1\n",
             isN3DS ? 1 : 0, topWidth, is3d ? 1 : 0, inputRedirectionEnabled ? 1 : 0, REMOTE_CONTROL_PORT);
     return rcSendStr(fd, msg);
 }
@@ -535,14 +622,28 @@ static bool rcHandleCommand(int fd, char *line)
         return rcSendStr(fd, "OK pong\n");
     else if(strcmp(line, "INFO") == 0)
         return rcSendInfo(fd);
-    else if(strcmp(line, "SHOT") == 0)
+    else if(strcmp(line, "INPUTSTATE") == 0)
     {
+        u32 state[12];
+        char msg[256];
+        InputRedirection_GetState(state);
+        sprintf(msg, "OK enabled=%u hid_patch=%lu ir_patch=%lu batch=%lu "
+                "hid=%08lx touch=%08lx circle=%08lx native_touch=%08lx native_circle=%08lx "
+                "remote_hid=%08lx remote_touch=%08lx remote_circle=%08lx remote_ir=%08lx\n",
+                inputRedirectionEnabled, state[9], state[10], state[11],
+                state[0], state[1], state[2], state[3], state[4],
+                state[5], state[6], state[7], state[8]);
+        return rcSendStr(fd, msg);
+    }
+    else if(strcmp(line, "SHOT") == 0 || strcmp(line, "SHOTR") == 0)
+    {
+        bool rle = line[4] == 'R';
         if(strcmp(args, "TOP") == 0)
-            return rcSendScreenshot(fd, true, true);
+            return rcSendScreenshot(fd, true, true, rle);
         else if(strcmp(args, "TOPR") == 0)
-            return rcSendScreenshot(fd, true, false);
+            return rcSendScreenshot(fd, true, false, rle);
         else if(strcmp(args, "BOT") == 0)
-            return rcSendScreenshot(fd, false, true);
+            return rcSendScreenshot(fd, false, true, rle);
         return rcSendStr(fd, "ERR syntax\n");
     }
     else if(strcmp(line, "LS") == 0)
@@ -563,7 +664,9 @@ static bool rcHandleCommand(int fd, char *line)
     {
         Result res;
         if(strcmp(args, "ON") == 0)
-            res = rcStartInputRedirection();
+            res = rcStartInputRedirection(false);
+        else if(strcmp(args, "FULL") == 0)
+            res = rcStartInputRedirection(true);
         else if(strcmp(args, "OFF") == 0)
             res = rcStopInputRedirection();
         else
@@ -572,6 +675,10 @@ static bool rcHandleCommand(int fd, char *line)
     }
     else if(strcmp(line, "PAD") == 0)
         return rcPad(fd, args);
+    else if(strcmp(line, "BATCH") == 0)
+        return rcBatch(fd, args);
+    else if(strcmp(line, "DRAG") == 0)
+        return rcDrag(fd, args);
     else if(strcmp(line, "REBOOT") == 0)
     {
         rcSendStr(fd, "OK\n");
@@ -594,7 +701,9 @@ static bool rcHandleCommand(int fd, char *line)
 
 static void rcServeClient(int fd)
 {
-    if(rcRecvLine(fd, rcLine, sizeof(rcLine), RC_AUTH_TIMEOUT_MS) < 0)
+    rcStream.offset = 0;
+    rcStream.count = 0;
+    if(RcStream_ReadLine(&rcStream, rcRecvSome, fd, rcLine, sizeof(rcLine), RC_AUTH_TIMEOUT_MS) < 0)
         return;
     if(strncmp(rcLine, "AUTH ", 5) != 0 || strcmp(rcLine + 5, rcPassword) != 0)
     {
@@ -607,7 +716,7 @@ static void rcServeClient(int fd)
 
     while(!rcShouldStop())
     {
-        if(rcRecvLine(fd, rcLine, sizeof(rcLine), RC_IDLE_TIMEOUT_MS) < 0)
+        if(RcStream_ReadLine(&rcStream, rcRecvSome, fd, rcLine, sizeof(rcLine), RC_IDLE_TIMEOUT_MS) < 0)
             return;
         if(!rcHandleCommand(fd, rcLine))
             return;
@@ -750,6 +859,7 @@ static void rcThreadMain(void)
 
             rcState = RC_CONNECTED;
             rcServeClient(client);
+            InputRedirection_ResetRemoteState();
             rcCloseSocket(client);
             rcState = RC_LISTENING;
         }

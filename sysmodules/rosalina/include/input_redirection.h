@@ -29,7 +29,7 @@
 #include <3ds/types.h>
 #include "MyThread.h"
 
-extern bool inputRedirectionEnabled;
+extern volatile bool inputRedirectionEnabled;
 extern Handle inputRedirectionThreadStartedEvent;
 
 extern int inputRedirectionStartResult;
@@ -37,6 +37,12 @@ extern int inputRedirectionStartResult;
 MyThread *inputRedirectionCreateThread(void);
 void inputRedirectionThreadMain(void);
 Result InputRedirection_Disable(s64 timeout);
-Result InputRedirection_DoOrUndoPatches(void);
+Result InputRedirection_ConfigurePatches(bool enabled, bool requestIr);
 void InputRedirection_SetRemoteState(const u32 *state);
+void InputRedirection_SetLocalBatchActive(bool active);
+void InputRedirection_SetLocalBatchState(const u32 *state);
 
+
+Result InputRedirection_SetPatches(bool enabled);
+void InputRedirection_ResetRemoteState(void);
+void InputRedirection_GetState(u32 state[12]);

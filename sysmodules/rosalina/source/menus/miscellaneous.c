@@ -258,7 +258,7 @@ void MiscellaneousMenu_InputRedirection(void)
             Draw_DrawString(10, 30, COLOR_WHITE, "Starting InputRedirection...");
             if(!done)
             {
-                res = InputRedirection_DoOrUndoPatches();
+                res = InputRedirection_SetPatches(true);
                 if(R_SUCCEEDED(res))
                 {
                     res = svcCreateEvent(&inputRedirectionThreadStartedEvent, RESET_STICKY);
@@ -272,12 +272,15 @@ void MiscellaneousMenu_InputRedirection(void)
                         if(res != 0)
                         {
                             svcCloseHandle(inputRedirectionThreadStartedEvent);
-                            InputRedirection_DoOrUndoPatches();
+                            InputRedirection_SetPatches(false);
                             inputRedirectionEnabled = false;
                         }
                         inputRedirectionStartResult = 0;
                     }
                 }
+
+                if(res != 0)
+                    InputRedirection_SetPatches(false);
 
                 if(res != 0)
                     sprintf(buf, "Starting InputRedirection... failed (0x%08lx).", (u32)res);

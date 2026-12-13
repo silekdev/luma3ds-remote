@@ -1,6 +1,8 @@
 # Luma3DS Remote
 
-An experimental, unofficial modification of [Luma3DS](https://github.com/LumaTeam/Luma3DS) v13.5 that adds a network remote-control server to Rosalina, together with a small Python command-line client. Developed as an AI-assisted hobby project with Claude, with testing on a New Nintendo 3DS XL. Not affiliated with or supported by LumaTeam.
+An experimental, unofficial fork of [Luma3DS](https://github.com/LumaTeam/Luma3DS) v13.5 for controlling a Nintendo 3DS over a local network. LumaTeam does not maintain or support this fork.
+
+The idea and original implementation come from [affemitwaffe091’s Luma3DS Remote](https://github.com/affemitwaffe091/luma3ds-remote), including the remote server and timed button input contributed by colin. This fork adds [YAML and JSON test scenarios](bridge/README.md), batched input, lossless screenshot compression and an optional MCP server. Remote input defaults to HID-only mode to avoid repeated movement on New 3DS systems.
 
 ## Features
 
@@ -11,7 +13,7 @@ An experimental, unofficial modification of [Luma3DS](https://github.com/LumaTea
 - Inspect process memory, and perform other advanced development operations on your own console.
 - Query system information and reboot or shut down the console.
 
-The client uses only the Python 3 standard library and does not require DroidDeck. It is intended for Linux, macOS, Windows with Python, and Android via Termux; not all host platforms or console models have been tested.
+The basic CLI and JSON runner use only the Python 3 standard library and do not require DroidDeck. It is intended for Linux, macOS, Windows with Python, and Android via Termux; not all host platforms or console models have been tested.
 
 ## Security and safety
 
@@ -24,7 +26,7 @@ The remote has powerful file, application and memory operations. Incorrect comma
 The full modified source is included. The original Luma3DS build requirements are listed in [the upstream README](README.upstream.md#building-from-source): Git, devkitARM/libctru (the devkitPro `3ds-dev` packages), `makerom`, and `firmtool` (v1.1 or later). Ensure the tools are on your PATH.
 
 ```sh
-git clone https://github.com/affemitwaffe091/luma3ds-remote.git
+git clone https://github.com/silekdev/luma3ds-remote.git
 cd luma3ds-remote
 make -j4
 ```
@@ -51,7 +53,11 @@ The output is `boot.firm`. Requires an already boot9strap-enabled console. Back 
    python3 bridge/3ds press A
    ```
 
-   Use `python3 bridge/3ds` without arguments for its command reference. On Termux, install Python and Git with `pkg install python git` if needed. No container or pip packages are needed for the client. The password passed as a command argument can be recorded by your shell history; use a private shell session and protect its history.
+   Use `python3 bridge/3ds` without arguments for its command reference. On Termux, install Python and Git with `pkg install python git` if needed. The basic commands need no container or pip packages. The password passed as a command argument can be recorded by your shell history; use a private shell session and protect its history.
+
+## Automated UI tests
+
+The [scenario and MCP guide](bridge/README.md) covers Azahar-style YAML and JSON, console-timed batches, touch drags and optional lossless screenshot compression. Validate [the example](bridge/examples/navigation.yaml) offline with `python3 bridge/3ds run bridge/examples/navigation.yaml --check` after installing PyYAML. The default HID-only mode passed three activation and shutdown cycles after a cold start on one New 3DS. Full IR sessions can still trigger repeated input in HOME after shutdown. Press and release physical ZL or ZR if that happens.
 
 ## Known issues
 
@@ -65,8 +71,8 @@ The output is `boot.firm`. Requires an already boot9strap-enabled console. Back 
 - `bridge/3ds`: Python command-line client.
 - `bridge/mock_server.py`: local development simulator (loopback only; its test password is not for real consoles).
 
-Based on upstream commit [`a50bf165`](https://github.com/LumaTeam/Luma3DS/commit/a50bf165f04f91c1bcf8a9384f773d4855cf50e1). The original remote commits and upstream history are preserved, along with later working-tree changes recovered from the original development environment.
+Based on upstream commit [`a50bf165`](https://github.com/LumaTeam/Luma3DS/commit/a50bf165f04f91c1bcf8a9384f773d4855cf50e1). The commit history preserves the contributions from LumaTeam and the original remote project.
 
 ## License and credits
 
-Luma3DS is licensed under GNU GPLv3; see [LICENSE](LICENSE). Existing component-specific licenses and copyright notices are retained. The remote additions are published under GPLv3 as part of this project. Thanks to LumaTeam and all upstream contributors; see [the original README](README.upstream.md#credits). The remote additions were developed with Claude and human-assisted hardware testing.
+Luma3DS is licensed under GNU GPLv3; see [LICENSE](LICENSE). Existing component-specific licenses and copyright notices are retained. The remote additions are published under GPLv3 as part of this project. Thanks to LumaTeam and all upstream contributors; see [the original README](README.upstream.md#credits). The original remote additions were developed with Claude. The scenario runner and firmware changes in this branch were developed with Codex and tested with human assistance.

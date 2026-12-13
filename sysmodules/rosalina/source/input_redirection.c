@@ -35,11 +35,14 @@
 #include "sleep.h"
 #include "sock_util.h"
 
-bool inputRedirectionEnabled = false;
+volatile bool inputRedirectionEnabled = false;
 Handle inputRedirectionThreadStartedEvent;
 
 static MyThread inputRedirectionThread;
 static u8 CTR_ALIGN(8) inputRedirectionThreadStack[0x4000];
+static LightLock remotePadLock;
+static bool localBatchActive;
+static bool hidPatched, irPatched;
 
 MyThread *inputRedirectionCreateThread(void)
 {
@@ -59,6 +62,7 @@ void inputRedirectionThreadMain(void)
 {
     Result res = 0;
     inputRedirectionStartResult = 0;
+    InputRedirection_ResetRemoteState();
 
     res = miniSocInit();
     if(R_FAILED(res))
@@ -139,11 +143,17 @@ void inputRedirectionThreadMain(void)
             else if(n < 12)
                 continue;
 
-            memcpy(hidDataPhys, buf, 12);
+            LightLock_Lock(&remotePadLock);
+            if(!localBatchActive)
+            {
+                memcpy(hidDataPhys, buf, 12);
+                if(n >= 20)
+                    memcpy(irDataPhys, buf + 12, 4);
+            }
+            LightLock_Unlock(&remotePadLock);
+
             if(n >= 20)
             {
-                memcpy(irDataPhys, buf + 12, 4);
-
                 oldSpecialButtons = specialButtons;
                 memcpy(&specialButtons, buf + 16, 4);
 
@@ -163,6 +173,7 @@ void inputRedirectionThreadMain(void)
             break;
     }
 
+    InputRedirection_ResetRemoteState();
     inputRedirectionEnabled = false;
     struct linger linger;
     linger.l_onoff = 1;
@@ -174,19 +185,52 @@ void inputRedirectionThreadMain(void)
     miniSocExit();
 }
 
-// Used by the remote control server: apply a full 20-byte input state
-// (hid, touch, circle pad, ir, special buttons) directly, with local timing.
-void InputRedirection_SetRemoteState(const u32 *state)
+// Clear only remote slots. Local touchscreen/Circle Pad samples belong to HID.
+void InputRedirection_ResetRemoteState(void)
 {
-    static u32 oldSpecial = 0;
+    static const u32 neutral[5] = { 0xfff, 0x2000000, 0x7ff7ff, 0x80800081, 0 };
+    LightLock_Lock(&remotePadLock);
+    InputRedirection_SetRemoteState(neutral);
+    localBatchActive = false;
+    LightLock_Unlock(&remotePadLock);
+}
 
+// Read-only diagnostics: preserve both the native HID samples and remote slots.
+void InputRedirection_GetState(u32 state[12])
+{
+    LightLock_Lock(&remotePadLock);
+    memcpy(state, PA_FROM_VA_PTR(hidData), sizeof(hidData));
+    state[8] = *(u32 *)PA_FROM_VA_PTR(irData);
+    state[9] = hidPatched;
+    state[10] = irPatched;
+    state[11] = localBatchActive;
+    LightLock_Unlock(&remotePadLock);
+}
+
+// Reserve the redirected controller state for a locally timed batch.
+void InputRedirection_SetLocalBatchActive(bool active)
+{
+    LightLock_Lock(&remotePadLock);
+    localBatchActive = active;
+    LightLock_Unlock(&remotePadLock);
+}
+
+void InputRedirection_SetLocalBatchState(const u32 *state)
+{
     u32 *hidDataPhys = PA_FROM_VA_PTR(hidData);
     hidDataPhys += 5; // skip to +20
     u32 *irDataPhys = PA_FROM_VA_PTR(irData);
 
     memcpy(hidDataPhys, state, 12);
     memcpy(irDataPhys, state + 3, 4);
+}
 
+// Used by PAD to apply a full 20-byte input state, including special buttons.
+void InputRedirection_SetRemoteState(const u32 *state)
+{
+    static u32 oldSpecial = 0;
+
+    InputRedirection_SetLocalBatchState(state);
     u32 special = state[4];
     if(!(oldSpecial & 1) && (special & 1)) // HOME button pressed
         srvPublishToSubscriber(0x204, 0);
@@ -444,62 +488,80 @@ static Result InputRedirection_DoUndoHidPatches(Handle processHandle, bool doPat
 
 Result InputRedirection_Disable(s64 timeout)
 {
-    if(!inputRedirectionEnabled)
-        return 0;
-
-    Result res = InputRedirection_DoOrUndoPatches();
-    if(R_FAILED(res))
-        return res;
-
+    // The UDP worker may already have exited without removing HID/IR hooks.
     inputRedirectionEnabled = false;
-    res = MyThread_Join(&inputRedirectionThread, timeout);
-    svcCloseHandle(inputRedirectionThreadStartedEvent);
+    InputRedirection_ResetRemoteState();
 
-    return res;
+    if(inputRedirectionThread.handle != 0)
+    {
+        Result joined = MyThread_Join(&inputRedirectionThread, timeout);
+        if(R_FAILED(joined))
+            return joined;
+        svcCloseHandle(inputRedirectionThreadStartedEvent);
+        inputRedirectionThreadStartedEvent = 0;
+    }
+    return InputRedirection_SetPatches(false);
 }
 
-Result InputRedirection_DoOrUndoPatches(void)
+// Keep the IR service on its native path until a client requests C-Stick
+// or ZL/ZR. Removing the IR hook before the first physical IR event can
+// cause HOME to report a held C-Stick direction on New 3DS.
+Result InputRedirection_SetPatches(bool enabled)
 {
-    static bool hidPatched = false;
-    static bool irPatched = false;
+    return InputRedirection_ConfigurePatches(enabled, enabled);
+}
+
+Result InputRedirection_ConfigurePatches(bool enabled, bool requestIr)
+{
+    // Do not tear down an existing IR session between ordinary button presses.
+    bool wantIr = enabled && (requestIr || irPatched) && GET_VERSION_MINOR(osGetKernelVersion()) >= 44;
+    bool changeHid = hidPatched != enabled;
+    bool changeIr = irPatched != wantIr;
+    if(!changeHid && !changeIr)
+        return 0;
 
     Handle hidProcHandle = 0, irProcHandle = 0;
-
-    // Prevent hid and ir from running, in any case
-
+    Result res = 0;
+    // The existing kernel synchronization mask pauses both services briefly.
+    // Only map and alter services whose patch state is changing.
     svcKernelSetState(0x10000, 4);
-
-    Result res = OpenProcessByName("hid", &hidProcHandle);
-    if (R_FAILED(res))
-        goto cleanup;
-
-    res = OpenProcessByName("ir", &irProcHandle);
-    if (R_FAILED(res))
-        goto cleanup;
-
-    if(R_SUCCEEDED(res))
+    if(changeHid)
     {
-        res = InputRedirection_DoUndoHidPatches(hidProcHandle, !hidPatched);
-        if (R_SUCCEEDED(res))
-            hidPatched = !hidPatched;
+        res = OpenProcessByName("hid", &hidProcHandle);
+        if(R_FAILED(res))
+            goto cleanup;
+    }
+    if(changeIr)
+    {
+        res = OpenProcessByName("ir", &irProcHandle);
+        if(R_FAILED(res))
+            goto cleanup;
     }
 
-    if(R_SUCCEEDED(res) && GET_VERSION_MINOR(osGetKernelVersion()) >= 44)
+    if(changeHid)
     {
-        res = InputRedirection_DoUndoIrPatches(irProcHandle, !irPatched);
-        if (R_SUCCEEDED(res))
-            irPatched = !irPatched;
-        else if (!irPatched)
+        res = InputRedirection_DoUndoHidPatches(hidProcHandle, enabled);
+        if(R_FAILED(res))
+            goto cleanup;
+        hidPatched = enabled;
+    }
+    if(changeIr)
+    {
+        res = InputRedirection_DoUndoIrPatches(irProcHandle, wantIr);
+        if(R_SUCCEEDED(res))
+            irPatched = wantIr;
+        else if(wantIr && changeHid)
         {
-            InputRedirection_DoUndoHidPatches(hidProcHandle, false);
-            hidPatched = false;
+            if(R_SUCCEEDED(InputRedirection_DoUndoHidPatches(hidProcHandle, false)))
+                hidPatched = false;
         }
     }
 
 cleanup:
     svcKernelSetState(0x10000, 4);
-
-    svcCloseHandle(hidProcHandle);
-    svcCloseHandle(irProcHandle);
+    if(hidProcHandle)
+        svcCloseHandle(hidProcHandle);
+    if(irProcHandle)
+        svcCloseHandle(irProcHandle);
     return res;
 }

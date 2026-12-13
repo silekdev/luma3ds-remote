@@ -1,0 +1,9 @@
+name: navigation
+description: "Exercise a test app's navigation and capture the resulting screens."
+steps:
+  - wait: 300
+  - press: DOWN
+    times: 2
+  - press: UP
+    times: 2
+  - screenshot: true
