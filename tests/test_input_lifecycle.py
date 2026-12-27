@@ -31,6 +31,11 @@ typedef long long s64;
 #define R_SUCCEEDED(x) ((x)>=0)
 #define GET_VERSION_MINOR(x) (x)
 static bool inputRedirectionEnabled, hidPatched, irPatched;
+typedef int LightLock;
+static LightLock patchConfigLock;
+static int lockDepth;
+static void LightLock_Lock(LightLock *l) { (void)l; assert(lockDepth==0); lockDepth++; }
+static void LightLock_Unlock(LightLock *l) { (void)l; assert(lockDepth==1); lockDepth--; }
 static struct { int handle; } inputRedirectionThread;
 static int inputRedirectionThreadStartedEvent;
 static int clears, hidCalls, irCalls, toggles, joinResult, irResult;
@@ -86,6 +91,7 @@ int main(void) {
     inputRedirectionThread.handle=9;joinResult=-2;
     assert(InputRedirection_Disable(100)==-2);
     assert(inputRedirectionThread.handle==9);
+    assert(lockDepth==0);
 }
 """
         with tempfile.TemporaryDirectory() as tmp:

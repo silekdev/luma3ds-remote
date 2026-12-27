@@ -62,10 +62,19 @@ void miniSocLockState(void)
     __dmb();
     if (!exclusiveStateEntered && isServiceUsable("ndm:u"))
     {
-        ndmuInit();
-        res = NDMU_EnterExclusiveState(NDM_EXCLUSIVE_STATE_INFRASTRUCTURE);
+        res = ndmuInit();
         if (R_SUCCEEDED(res))
-            res = NDMU_LockState(); // prevents ndm from switching to StreetPass when the lid is closed
+        {
+            res = NDMU_EnterExclusiveState(NDM_EXCLUSIVE_STATE_INFRASTRUCTURE);
+            if (R_SUCCEEDED(res))
+            {
+                res = NDMU_LockState(); // prevents ndm from switching to StreetPass when the lid is closed
+                if (R_FAILED(res))
+                    NDMU_LeaveExclusiveState();
+            }
+            if (R_FAILED(res))
+                ndmuExit();
+        }
         exclusiveStateEntered = R_SUCCEEDED(res);
         __dmb();
     }
@@ -73,19 +82,16 @@ void miniSocLockState(void)
 
 void miniSocUnlockState(bool force)
 {
-    Result res = 0;
-
     __dmb();
     if (exclusiveStateEntered)
     {
         if (!force)
         {
-            res = NDMU_UnlockState();
-            if (R_SUCCEEDED(res))
-                res = NDMU_LeaveExclusiveState();
+            NDMU_UnlockState();
+            NDMU_LeaveExclusiveState();
         }
         ndmuExit();
-        exclusiveStateEntered = R_FAILED(res);
+        exclusiveStateEntered = false;
         __dmb();
     }
 }
@@ -166,10 +172,9 @@ Result miniSocExitDirect(void)
     miniSocHandle = 0;
 
     svcControlMemory(&tmp, socContextAddr, socContextAddr, socContextSize, MEMOP_FREE, MEMPERM_DONTCARE);
-    if(ret == 0)
+    miniSocUnlockState(false);
+    if(miniSocEnabled)
     {
-        miniSocUnlockState(false);
-
         miniSocEnabled = false;
         svcKernelSetState(0x10000, 0x10);
     }

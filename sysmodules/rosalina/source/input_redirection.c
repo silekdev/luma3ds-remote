@@ -41,6 +41,7 @@ Handle inputRedirectionThreadStartedEvent;
 static MyThread inputRedirectionThread;
 static u8 CTR_ALIGN(8) inputRedirectionThreadStack[0x4000];
 static LightLock remotePadLock;
+static LightLock patchConfigLock;
 static bool localBatchActive;
 static bool hidPatched, irPatched;
 
@@ -513,12 +514,16 @@ Result InputRedirection_SetPatches(bool enabled)
 
 Result InputRedirection_ConfigurePatches(bool enabled, bool requestIr)
 {
+    LightLock_Lock(&patchConfigLock);
     // Do not tear down an existing IR session between ordinary button presses.
     bool wantIr = enabled && (requestIr || irPatched) && GET_VERSION_MINOR(osGetKernelVersion()) >= 44;
     bool changeHid = hidPatched != enabled;
     bool changeIr = irPatched != wantIr;
     if(!changeHid && !changeIr)
+    {
+        LightLock_Unlock(&patchConfigLock);
         return 0;
+    }
 
     Handle hidProcHandle = 0, irProcHandle = 0;
     Result res = 0;
@@ -563,5 +568,6 @@ cleanup:
         svcCloseHandle(hidProcHandle);
     if(irProcHandle)
         svcCloseHandle(irProcHandle);
+    LightLock_Unlock(&patchConfigLock);
     return res;
 }

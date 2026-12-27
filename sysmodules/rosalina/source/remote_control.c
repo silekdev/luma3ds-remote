@@ -69,6 +69,12 @@ static inline bool rcShouldStop(void)
     return !remoteControlEnabled || preTerminationRequested;
 }
 
+static void rcSleepUnlessStopped(u32 ms)
+{
+    for(u32 t = 0; t < ms && !rcShouldStop(); t += 100)
+        svcSleepThread(100 * 1000 * 1000LL);
+}
+
 /* ---------------------------------------------------------------- config */
 
 static Result rcLoadConfig(void)
@@ -116,7 +122,7 @@ static Result rcLoadConfig(void)
 
 /* --------------------------------------------------------------- sockets */
 
-// 1: readable (or hung up), 0: timeout or stop requested, -1: error
+// 1: readable, 0: timeout or stop requested, -1: error or disconnect
 static int rcWaitReadable(int fd, u32 timeoutMs)
 {
     u32 waited = 0;
@@ -128,14 +134,55 @@ static int rcWaitReadable(int fd, u32 timeoutMs)
         pfd.revents = 0;
 
         int r = socPoll(&pfd, 1, 100);
-        if(r > 0)
-            return 1;
         if(r < 0)
             return -1;
+        if(r > 0)
+        {
+            if((pfd.revents & (POLLERR | POLLNVAL)) ||
+               ((pfd.revents & POLLHUP) && !(pfd.revents & POLLIN)))
+                return -1;
+            if(pfd.revents & POLLIN)
+                return 1;
+            return -1;
+        }
 
         waited += 100;
         if(waited >= timeoutMs)
             return 0;
+        if((waited % 5000) == 0 && !Wifi__IsConnected())
+            return -1;
+    }
+    return 0;
+}
+
+// 1: writable, 0: timeout or stop requested, -1: error or disconnect
+static int rcWaitWritable(int fd, u32 timeoutMs)
+{
+    u32 waited = 0;
+    while(!rcShouldStop())
+    {
+        struct pollfd pfd;
+        pfd.fd = fd;
+        pfd.events = POLLOUT;
+        pfd.revents = 0;
+
+        int r = socPoll(&pfd, 1, 100);
+        if(r < 0)
+            return -1;
+        if(r > 0)
+        {
+            if(pfd.revents & (POLLERR | POLLHUP | POLLNVAL))
+                return -1;
+            if(pfd.revents & POLLOUT)
+                return 1;
+            return -1;
+        }
+
+        waited += 100;
+        if(waited >= timeoutMs)
+            return 0;
+        if((waited % 5000) == 0 && !Wifi__IsConnected())
+            return -1;
     }
     return 0;
 }
@@ -145,6 +192,8 @@ static bool rcSendAll(int fd, const void *data, u32 len)
     const u8 *p = (const u8 *)data;
     while(len > 0)
     {
+        if(rcWaitWritable(fd, 30 * 1000) != 1)
+            return false;
         u32 chunk = len > 0x1F00 ? 0x1F00 : len;
         int n = socSend(fd, p, chunk, 0);
         if(n <= 0)
@@ -517,10 +566,10 @@ static bool rcPad(int fd, char *args)
     InputRedirection_SetRemoteState(state);
     if(ms > 0)
     {
-        svcSleepThread((s64)ms * 1000 * 1000LL);
+        rcSleepUnlessStopped(ms);
         InputRedirection_SetRemoteState(rcNeutralPad);
     }
-    return rcSendStr(fd, "OK\n");
+    return !rcShouldStop() && rcSendStr(fd, "OK\n");
 }
 
 static int rcRecvReady(int fd, void *data, size_t size, u32 timeoutMs)
@@ -747,12 +796,6 @@ static bool rcNetworkReady(void)
     return Wifi__IsConnected();
 }
 
-static void rcSleepUnlessStopped(u32 ms)
-{
-    for(u32 t = 0; t < ms && !rcShouldStop(); t += 100)
-        svcSleepThread(100 * 1000 * 1000LL);
-}
-
 static void rcThreadMain(void)
 {
     if(rcBootMode)
@@ -802,11 +845,20 @@ static void rcThreadMain(void)
             continue;
         }
 
+        long hostId = socGethostid();
+        if(hostId == 0 || hostId == -1)
+        {
+            rcCloseSocket(sock);
+            miniSocExit();
+            rcSleepUnlessStopped(2000);
+            continue;
+        }
+
         struct sockaddr_in saddr;
         memset(&saddr, 0, sizeof(saddr));
         saddr.sin_family = AF_INET;
         saddr.sin_port = htons(REMOTE_CONTROL_PORT);
-        saddr.sin_addr.s_addr = socGethostid();
+        saddr.sin_addr.s_addr = (u32)hostId;
 
         res = socBind(sock, (struct sockaddr *)&saddr, sizeof(struct sockaddr_in));
         if(res == 0)
@@ -833,35 +885,41 @@ static void rcThreadMain(void)
             pfd.revents = 0;
 
             int r = socPoll(&pfd, 1, 100);
-            if(r < -10000)
+            if(r < 0)
                 break;
-            if(r <= 0)
+            if(r == 0)
             {
-                // Every ~5s, make sure we're still on Wi-Fi (the IP may have changed).
+                // Every ~5s, make sure we're still on Wi-Fi with the same IP.
                 if(++idleTicks >= 50)
                 {
                     idleTicks = 0;
-                    if(!Wifi__IsConnected())
+                    if(!Wifi__IsConnected() || (u32)socGethostid() != rcIp)
                         break;
                 }
                 continue;
             }
+            if((pfd.revents & (POLLERR | POLLHUP | POLLNVAL)) || !(pfd.revents & POLLIN))
+                break;
 
             struct sockaddr_in caddr;
             socklen_t clen = sizeof(caddr);
             int client = socAccept(sock, (struct sockaddr *)&caddr, &clen);
             if(client < 0)
             {
-                if(client < -10000)
+                if(client < -10000 || !Wifi__IsConnected() || (u32)socGethostid() != rcIp)
                     break;
+                rcSleepUnlessStopped(100);
                 continue;
             }
 
+            idleTicks = 0;
             rcState = RC_CONNECTED;
             rcServeClient(client);
             InputRedirection_ResetRemoteState();
             rcCloseSocket(client);
             rcState = RC_LISTENING;
+            if(!Wifi__IsConnected() || (u32)socGethostid() != rcIp)
+                break;
         }
 
         rcCloseSocket(sock);
@@ -893,7 +951,7 @@ static Result rcCreateThread(bool bootMode)
     rcBootMode = bootMode;
     rcLastError = 0;
     remoteControlEnabled = true;
-    Result res = MyThread_Create(&rcThread, rcThreadMain, rcThreadStack, sizeof(rcThreadStack), 0x30, CORE_SYSTEM);
+    Result res = MyThread_Create(&rcThread, rcThreadMain, rcThreadStack, sizeof(rcThreadStack), 53, CORE_SYSTEM);
     if(R_FAILED(res))
     {
         remoteControlEnabled = false;

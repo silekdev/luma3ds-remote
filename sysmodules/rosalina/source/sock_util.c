@@ -337,7 +337,10 @@ bool    Wifi__IsConnected(void)
     u32     status = 0;
     u32     wifistatus = 0;
 
-    acInit();
-    return R_SUCCEEDED(ACU_GetWifiStatus(&wifistatus)) && wifistatus > 0
+    if (R_FAILED(acInit()))
+        return false;
+    bool connected = R_SUCCEEDED(ACU_GetWifiStatus(&wifistatus)) && wifistatus > 0
         && R_SUCCEEDED(ACU_GetStatus(&status)) && status != 1;
+    acExit();
+    return connected;
 }

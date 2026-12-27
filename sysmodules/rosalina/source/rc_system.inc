@@ -244,7 +244,7 @@ static bool rcInstallCia(int fd, char *path)
         res = AM_StartCiaInstall(MEDIATYPE_SD, &cia);
     if(R_SUCCEEDED(res))
     {
-        while(done < size)
+        while(done < size && !rcShouldStop())
         {
             res = IFile_Read(&f, &n, rcBuf, RC_BUF_SIZE);
             if(R_FAILED(res) || n == 0)
@@ -255,7 +255,7 @@ static bool rcInstallCia(int fd, char *path)
                 break;
             done += n;
         }
-        if(R_SUCCEEDED(res) && done == size)
+        if(R_SUCCEEDED(res) && done == size && !rcShouldStop())
             res = AM_FinishCiaInstall(cia);
         else
             AM_CancelCIAInstall(cia);
