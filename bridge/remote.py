@@ -3,10 +3,12 @@ import json
 import os
 import socket
 import struct
+import sys
 import zlib
 
 CFG = os.path.expanduser("~/.config/3ds-rc/config.json")
 TCP_PORT = 4955
+MAX_LISTING_LINES = 65536
 
 BUTTONS = {"A": 0, "B": 1, "SELECT": 2, "START": 3, "RIGHT": 4, "LEFT": 5, "UP": 6, "DOWN": 7,
            "R": 8, "L": 9, "X": 10, "Y": 11}
@@ -70,12 +72,16 @@ class Conn:
             raise RemoteError("short read (%d of %d bytes)" % (len(data), n))
         return data
 
-    def payload(self, text):
+    def payload(self, text, max_size=None):
         reply = self.cmd(text)
         fields = reply.split()
         if len(fields) != 2 or fields[0] != "OK" or not fields[1].isdecimal():
             raise RemoteError(reply)
         size = int(fields[1])
+        if size > sys.maxsize:
+            raise RemoteError("invalid payload size")
+        if max_size is not None and size > max_size:
+            raise RemoteError("invalid payload size")
         if text.startswith("SHOT ") and size > 64 + 800 * 480 * 3:
             raise RemoteError("invalid payload size")
         return self.read_exact(size)
@@ -91,6 +97,7 @@ class Conn:
     def close(self, graceful=True):
         try:
             if graceful:
+                self.s.settimeout(2)
                 self.s.sendall(b"QUIT\n")
         except OSError:
             pass

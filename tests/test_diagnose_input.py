@@ -45,7 +45,7 @@ class FakeConn:
     def line(self):
         return "."
 
-    def payload(self, cmd):
+    def payload(self, cmd, max_size=None):
         self.tick += 1
         kind = "ir" if "10004000" in cmd else "hid"
         return ring(kind, self.tick, self.held if kind == "ir" else 0)
@@ -101,6 +101,20 @@ class DiagnosticTests(unittest.TestCase):
             with self.assertRaises(TimeoutError):
                 self.execute(original, cycles=1)
         self.assertTrue(original.closed)
+        self.assertEqual(original.commands.count("INPUT OFF"), 1)
         self.assertIn("INPUT OFF", fresh.commands)
         self.assertIn("INPUTSTATE", fresh.commands)
         self.assertFalse(fresh.enabled)
+
+    def test_baseline_network_error_does_not_reuse_dead_conn(self):
+        conn = FakeConn()
+        def fail_payload(cmd, max_size=None):
+            if conn.tick >= 4:
+                raise TimeoutError("dropped")
+            conn.tick += 1
+            kind = "ir" if "10004000" in cmd else "hid"
+            return ring(kind, conn.tick)
+        conn.payload = fail_payload
+        with self.assertRaises(TimeoutError):
+            self.execute(conn, cycles=0)
+        self.assertEqual(conn.commands.count("INPUTSTATE"), 1)

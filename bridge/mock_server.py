@@ -121,7 +121,12 @@ def serve(c, server=None):
             c.sendall(b"OK %d\n" % len(data) + data)
         elif cmd == "PUT":
             n, _, path = args.partition(" ")
-            data = f.read(int(n))
+            if not n.isdecimal() or not path:
+                raise ValueError("invalid PUT syntax")
+            size = int(n)
+            data = f.read(size)
+            if len(data) != size:
+                raise ValueError("short PUT payload")
             with open(p(path), "wb") as file:
                 file.write(data)
             c.sendall(b"OK\n")
@@ -189,6 +194,7 @@ class MockServer(socketserver.ThreadingTCPServer):
 
 class _Handler(socketserver.BaseRequestHandler):
     def handle(self):
+        self.request.settimeout(30)
         self.server.connections += 1
         try:
             serve(self.request, self.server)

@@ -11,7 +11,7 @@ from pathlib import Path
 import struct
 import time
 
-from remote import Conn, load_cfg
+from remote import MAX_LISTING_LINES, Conn, RemoteError, load_cfg
 
 
 def decode_ring(data, kind):
@@ -40,12 +40,14 @@ def parse_state(reply):
 def validate_mapping(conn, pid, addresses):
     conn.ok(f"MEMMAP {pid}")
     regions = []
-    while True:
+    for _ in range(MAX_LISTING_LINES):
         line = conn.line()
         if line == ".":
             break
         fields = line.split()
         regions.append((int(fields[0], 16), int(fields[1], 16), fields[2], fields[3]))
+    else:
+        raise RemoteError("unterminated listing")
     for addr in addresses:
         if not any(start <= addr and addr + 192 <= start + size and
                    perms == "r--" and state == "6"
@@ -63,7 +65,7 @@ def record(conn, out, *, pid, hid_address, ir_address, cycles=0,
         raise RuntimeError("Diagnostic requires InputRedirection already disabled")
     # Validate both supplied addresses before enabling anything.
     for kind, addr in (("hid", hid_address), ("ir", ir_address)):
-        decode_ring(conn.payload(f"MEMR {pid} {addr:x} 192"), kind)
+        decode_ring(conn.payload(f"MEMR {pid} {addr:x} 192", max_size=192), kind)
 
     phase = "baseline"
     changed = False
@@ -85,20 +87,23 @@ def record(conn, out, *, pid, hid_address, ir_address, cycles=0,
             raise RuntimeError("Cleanup did not remove all input patches: " + reply)
         return reply
 
-    def cleanup():
-        try:
-            reply = conn.ok("INPUT OFF")
-            diagnostic = disabled_state(conn)
-            emit("cleanup", reply=reply, diagnostic=diagnostic)
-            return diagnostic
-        except Exception as exc:
-            emit("cleanup_retry", error=str(exc))
-            conn.close(graceful=False)
-            with Conn(load_cfg()) as fresh:
-                reply = fresh.ok("INPUT OFF")
-                diagnostic = disabled_state(fresh)
+    def cleanup(reuse_conn=True):
+        if reuse_conn:
+            try:
+                reply = conn.ok("INPUT OFF")
+                diagnostic = disabled_state(conn)
                 emit("cleanup", reply=reply, diagnostic=diagnostic)
                 return diagnostic
+            except Exception as exc:
+                emit("cleanup_retry", error=str(exc))
+        else:
+            emit("cleanup_retry", error="reconnecting after connection error")
+        conn.close(graceful=False)
+        with Conn(load_cfg(), timeout=10) as fresh:
+            reply = fresh.ok("INPUT OFF")
+            diagnostic = disabled_state(fresh)
+            emit("cleanup", reply=reply, diagnostic=diagnostic)
+            return diagnostic
 
     def sample(seconds):
         nonlocal count, anomalous
@@ -108,7 +113,7 @@ def record(conn, out, *, pid, hid_address, ir_address, cycles=0,
             # IR first. Read the current index and all eight entries together.
             for kind, addr in (("ir", ir_address), ("hid", hid_address)):
                 began = time.monotonic() - start
-                ring = decode_ring(conn.payload(f"MEMR {pid} {addr:x} 192"), kind)
+                ring = decode_ring(conn.payload(f"MEMR {pid} {addr:x} 192", max_size=192), kind)
                 ring["request_started"] = began
                 ring["received"] = time.monotonic() - start
                 tick = ring["ticks"][0]
@@ -138,6 +143,8 @@ def record(conn, out, *, pid, hid_address, ir_address, cycles=0,
     emit("start", pid=pid, hid_address=hex(hid_address), ir_address=hex(ir_address),
          info=info, baseline_type=baseline_type,
          note="Sequential snapshots, not atomic. Timestamps show publication, not new physical reads.")
+    failed = False
+    conn_broken = False
     try:
         sample(baseline)
         if not all(advancing.values()):
@@ -162,10 +169,17 @@ def record(conn, out, *, pid, hid_address, ir_address, cycles=0,
             emit("command_end", command="INPUT OFF", reply=conn.ok("INPUT OFF"), phase=phase)
             sample(disabled)
             emit("disabled_state", phase=phase, diagnostic=disabled_state(conn))
+    except (OSError, RemoteError):
+        failed = True
+        conn_broken = True
+        raise
+    except BaseException:
+        failed = True
+        raise
     finally:
         if changed:
-            final_state = cleanup()
-        else:
+            final_state = cleanup(reuse_conn=not conn_broken)
+        elif not failed:
             final_state = disabled_state(conn)
     emit("complete", samples=count, unexpected_input=anomalous,
          diagnostic=final_state)
